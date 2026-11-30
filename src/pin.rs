@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -362,38 +363,59 @@ impl Npm {
     // only, taken from relcut's own, never from the runner's files a script
     // may have written since. A planted NODE_OPTIONS or npm_config_* ends here.
     pub fn private_command(&self, dir: &Path) -> Command {
-        const KEPT: [&str; 19] = [
-            "CI",
-            "GITHUB_ACTIONS",
-            "PATH",
-            "HOME",
-            "TMPDIR",
-            "TMP",
-            "TEMP",
-            "LANG",
-            "LC_ALL",
-            "LC_CTYPE",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "no_proxy",
-            "NODE_EXTRA_CA_CERTS",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-        ];
         let mut cmd = Command::new(&self.node);
         cmd.arg(&self.cli).current_dir(dir).env_clear();
-        for key in KEPT {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
+        cmd.envs(private_env(std::env::vars_os()));
         cmd.env("NPM_CONFIG_USERCONFIG", dir.join(".npmrc"));
         crate::credentials::confine(&mut cmd);
         cmd
     }
+}
+
+const PRIVATE_ENV: [&str; 19] = [
+    "CI",
+    "GITHUB_ACTIONS",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+const PROVENANCE_ENV: [&str; 12] = [
+    "GITHUB_SERVER_URL",
+    "GITHUB_REPOSITORY",
+    "GITHUB_REPOSITORY_ID",
+    "GITHUB_REPOSITORY_OWNER_ID",
+    "GITHUB_REF",
+    "GITHUB_SHA",
+    "GITHUB_WORKFLOW_REF",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_RUN_ID",
+    "GITHUB_RUN_ATTEMPT",
+    "RUNNER_ENVIRONMENT",
+    "RUNNER_GENERATE_ARTIFACTS_METADATA",
+];
+
+fn private_env(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = (OsString, OsString)> {
+    vars.into_iter().filter(|(key, _)| {
+        key.to_str()
+            .is_some_and(|key| PRIVATE_ENV.contains(&key) || PROVENANCE_ENV.contains(&key))
+    })
 }
 
 #[cfg(test)]
@@ -421,6 +443,39 @@ mod tests {
         std::os::unix::fs::symlink("../lib/node_modules/npm/bin/npm-cli.js", bin.join("npm"))
             .unwrap();
         (bin.join("node"), bin.join("npm"))
+    }
+
+    #[test]
+    fn the_private_npm_sees_what_provenance_needs_and_no_more() {
+        let vars = [
+            ("PATH", "/bin"),
+            ("GITHUB_REPOSITORY", "o/r"),
+            (
+                "GITHUB_WORKFLOW_REF",
+                "o/r/.github/workflows/release.yml@refs/heads/main",
+            ),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("NODE_OPTIONS", "--require /tmp/planted.js"),
+            ("npm_config_registry", "https://planted.example"),
+            ("GITHUB_TOKEN", "ghs-secret"),
+            ("GITHUB_ENV", "/runner/env"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let mut kept: Vec<String> = private_env(vars)
+            .map(|(k, _)| k.into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "GITHUB_REPOSITORY",
+                "GITHUB_RUN_ATTEMPT",
+                "GITHUB_WORKFLOW_REF",
+                "PATH",
+                "RUNNER_ENVIRONMENT",
+            ]
+        );
     }
 
     #[test]
